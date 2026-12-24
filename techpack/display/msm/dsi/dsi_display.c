@@ -6951,7 +6951,8 @@ int dsi_display_set_mode(struct dsi_display *display,
 		goto error;
 	}
 
-	if (dsi_panel_initialized(display->panel))
+	if (dsi_panel_initialized(display->panel) &&
+			adj_mode.timing.refresh_rate == 60)
 		dsi_panel_set_backlight_control(display->panel, &adj_mode);
 
 	DSI_INFO("mdp_transfer_time_us=%dus\n",

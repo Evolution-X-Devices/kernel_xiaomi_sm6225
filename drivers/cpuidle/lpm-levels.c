@@ -40,9 +40,6 @@
 #include "lpm-levels.h"
 #include <trace/events/power.h>
 #include "../clk/clk.h"
-#ifdef CONFIG_LPM_WFI_SCREEN_ON
-#include <drm/drm_panel.h>
-#endif
 #define CREATE_TRACE_POINTS
 #include <trace/events/trace_msm_low_power.h>
 
@@ -97,53 +94,8 @@ static void cluster_prepare(struct lpm_cluster *cluster,
 static bool print_parsed_dt;
 module_param_named(print_parsed_dt, print_parsed_dt, bool, 0664);
 
-#ifdef CONFIG_LPM_WFI_SCREEN_ON
-static bool sleep_disabled = true;
-module_param_named(sleep_disabled, sleep_disabled, bool, 0444);
-
-static int lpm_drm_panel_notify(struct notifier_block *nb,
-		unsigned long val, void *ptr)
-{
-	struct drm_panel_notifier *evdata = ptr;
-	int *blank;
-
-	if (val != DRM_PANEL_EARLY_EVENT_BLANK || !evdata || !evdata->data)
-		return NOTIFY_OK;
-
-	blank = evdata->data;
-	switch (*blank) {
-	case DRM_PANEL_BLANK_UNBLANK:
-		sleep_disabled = true;
-		wake_up_all_idle_cpus();
-		break;
-	case DRM_PANEL_BLANK_POWERDOWN:
-	case DRM_PANEL_BLANK_LP1:
-        case DRM_PANEL_BLANK_LP2:
-		sleep_disabled = false;
-		wake_up_all_idle_cpus();
-		break;
-	default:
-		break;
-	}
-
-	return NOTIFY_OK;
-}
-
-static struct notifier_block drm_notifier = {
-	.notifier_call = lpm_drm_panel_notify,
-};
-
-extern struct drm_panel *get_active_panel(void);
-#else
 static bool sleep_disabled;
 module_param_named(sleep_disabled, sleep_disabled, bool, 0664);
-#endif
-
-bool lpm_sleep_disabled(void)
-{
-	return sleep_disabled;
-}
-EXPORT_SYMBOL(lpm_sleep_disabled);
 
 /**
  * msm_cpuidle_get_deep_idle_latency - Get deep idle latency value
@@ -641,7 +593,10 @@ static inline bool lpm_disallowed(s64 sleep_us, int cpu, struct lpm_cpu *pm_cpu)
 {
 	uint64_t bias_time = 0;
 
-	if (sleep_us < 0)
+	if (cpu_isolated(cpu))
+		goto out;
+
+	if (sleep_disabled)
 		return true;
 
 	bias_time = sched_lpm_disallowed_time(cpu);
@@ -649,6 +604,10 @@ static inline bool lpm_disallowed(s64 sleep_us, int cpu, struct lpm_cpu *pm_cpu)
 		pm_cpu->bias = bias_time;
 		return true;
 	}
+
+out:
+	if (sleep_us < 0)
+		return true;
 
 	return false;
 }
@@ -669,11 +628,13 @@ static void calculate_next_wakeup(uint32_t *next_wakeup_us,
 }
 
 static int cpu_power_select(struct cpuidle_device *dev,
-		struct lpm_cpu *cpu, s64 sleep_us)
+		struct lpm_cpu *cpu)
 {
+	ktime_t delta_next;
 	int best_level = 0;
 	uint32_t latency_us = pm_qos_request_for_cpu(PM_QOS_CPU_DMA_LATENCY,
 							dev->cpu);
+	s64 sleep_us = ktime_to_us(tick_nohz_get_sleep_length(&delta_next));
 	uint32_t modified_time_us = 0;
 	uint32_t next_event_us = 0;
 	int i, idx_restrict;
@@ -705,7 +666,7 @@ static int cpu_power_select(struct cpuidle_device *dev,
 		calculate_next_wakeup(&next_wakeup_us, next_event_us,
 				      lvl_latency_us, sleep_us);
 
-		if (!i) {
+		if (!i && !cpu_isolated(dev->cpu)) {
 			/*
 			 * If the next_wake_us itself is not sufficient for
 			 * deeper low power modes than clock gating do not
@@ -1036,7 +997,7 @@ static int cluster_select(struct lpm_cluster *cluster, bool from_idle,
 					&level->num_cpu_votes))
 			continue;
 
-		if (from_idle && latency_us <= pwr_params->exit_latency)
+		if (from_idle && latency_us < pwr_params->exit_latency)
 			break;
 
 		if (sleep_us < (pwr_params->exit_latency +
@@ -1132,7 +1093,7 @@ static void cluster_prepare(struct lpm_cluster *cluster,
 	if (cluster->min_child_level > child_idx)
 		return;
 
-	spin_lock(&cluster->sync_lock);
+	raw_spin_lock(&cluster->sync_lock);
 	cpumask_or(&cluster->num_children_in_sync, cpu,
 			&cluster->num_children_in_sync);
 
@@ -1185,10 +1146,10 @@ static void cluster_prepare(struct lpm_cluster *cluster,
 	cluster_prepare(cluster->parent, &cluster->num_children_in_sync, i,
 			from_idle, start_time);
 
-	spin_unlock(&cluster->sync_lock);
+	raw_spin_unlock(&cluster->sync_lock);
 	return;
 failed:
-	spin_unlock(&cluster->sync_lock);
+	raw_spin_unlock(&cluster->sync_lock);
 	if (!IS_ERR_OR_NULL(cluster->stats))
 		cluster->stats->sleep_time = 0;
 }
@@ -1207,7 +1168,7 @@ static void cluster_unprepare(struct lpm_cluster *cluster,
 	if (cluster->min_child_level > child_idx)
 		return;
 
-	spin_lock(&cluster->sync_lock);
+	raw_spin_lock(&cluster->sync_lock);
 	last_level = cluster->default_level;
 	first_cpu = cpumask_equal(&cluster->num_children_in_sync,
 				&cluster->child_cpus);
@@ -1253,7 +1214,7 @@ static void cluster_unprepare(struct lpm_cluster *cluster,
 	cluster_unprepare(cluster->parent, &cluster->child_cpus,
 			last_level, from_idle, end_time, success);
 unlock_return:
-	spin_unlock(&cluster->sync_lock);
+	raw_spin_unlock(&cluster->sync_lock);
 }
 
 static inline void cpu_prepare(struct lpm_cpu *cpu, int cpu_index,
@@ -1294,7 +1255,7 @@ static int get_cluster_id(struct lpm_cluster *cluster, int *aff_lvl,
 	if (!cluster)
 		return 0;
 
-	spin_lock(&cluster->sync_lock);
+	raw_spin_lock(&cluster->sync_lock);
 
 	if (!cpumask_equal(&cluster->num_children_in_sync,
 				&cluster->child_cpus))
@@ -1320,7 +1281,7 @@ static int get_cluster_id(struct lpm_cluster *cluster, int *aff_lvl,
 			(*aff_lvl)++;
 	}
 unlock_and_return:
-	spin_unlock(&cluster->sync_lock);
+	raw_spin_unlock(&cluster->sync_lock);
 	return state_id;
 }
 
@@ -1367,16 +1328,11 @@ static int lpm_cpuidle_select(struct cpuidle_driver *drv,
 		struct cpuidle_device *dev, bool *stop_tick)
 {
 	struct lpm_cpu *cpu = per_cpu(cpu_lpm, dev->cpu);
-	ktime_t delta_next;
-	ktime_t duration = tick_nohz_get_sleep_length(&delta_next);
 
-	if (duration <= TICK_NSEC)
-		*stop_tick = false;
-
-	if (!cpu || sleep_disabled)
+	if (!cpu)
 		return 0;
 
-	return cpu_power_select(dev, cpu, ktime_to_us(duration));
+	return cpu_power_select(dev, cpu);
 }
 
 static void update_ipi_history(int cpu)
@@ -1436,11 +1392,6 @@ static int lpm_cpuidle_enter(struct cpuidle_device *dev,
 	ktime_t start = ktime_get();
 	uint64_t start_time = ktime_to_ns(start), end_time;
 
-	if (sleep_disabled) {
-		cpu_do_idle();
-		return 0;
-	}
-
 	cpu_prepare(cpu, idx, true);
 	cluster_prepare(cpu->parent, cpumask, idx, true, start_time);
 
@@ -1466,7 +1417,8 @@ exit:
 		clusttimer_cancel();
 	}
 	if (cpu->bias) {
-		biastimer_cancel();
+		if (!idx)
+			biastimer_cancel();
 		cpu->bias = 0;
 	}
 	local_irq_enable();
@@ -1599,13 +1551,13 @@ static int cluster_cpuidle_register(struct lpm_cluster *cl)
 			while (p) {
 				int j;
 
-				spin_lock(&p->sync_lock);
+				raw_spin_lock(&p->sync_lock);
 				cpumask_set_cpu(cpu, &p->num_children_in_sync);
 				for (j = 0; j < p->nlevels; j++)
 					cpumask_copy(
 						&p->levels[j].num_cpu_votes,
 						&p->num_children_in_sync);
-				spin_unlock(&p->sync_lock);
+				raw_spin_unlock(&p->sync_lock);
 				p = p->parent;
 			}
 		}
@@ -1756,18 +1708,6 @@ static int lpm_probe(struct platform_device *pdev)
 	unsigned int cpu;
 	struct hrtimer *cpu_histtimer;
 	struct kobject *module_kobj = NULL;
-#ifdef CONFIG_LPM_WFI_SCREEN_ON
-	struct drm_panel *active_panel = get_active_panel();
-
-	if (!active_panel)
-		return -EPROBE_DEFER;
-
-	ret = drm_panel_notifier_register(active_panel, &drm_notifier);
-	if (ret)
-		pr_err("Failed to register DRM panel notifier, ret=%d\n", ret);
-	else
-		pr_info("Registered DRM panel notifier\n");
-#endif
 
 	get_online_cpus();
 	lpm_root_node = lpm_of_parse_cluster(pdev);

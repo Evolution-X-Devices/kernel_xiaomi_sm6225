@@ -256,12 +256,8 @@ int fts_ex_mode_recovery(struct fts_ts_data *ts_data)
 	if (ts_data->cover_mode)
 		fts_ex_mode_switch(MODE_COVER, ENABLE);
 
-	/*
- 	* Replacement FT3418 panels need a write to register 0x8B
- 	* after reset/resume to start touch scanning.
- 	*/
-	fts_ex_mode_switch(MODE_CHARGER,
-        	           ts_data->charger_mode ? ENABLE : DISABLE);
+	if (ts_data->charger_mode)
+		fts_ex_mode_switch(MODE_CHARGER, ENABLE);
 
 	return 0;
 }
